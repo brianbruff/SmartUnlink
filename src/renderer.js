@@ -51,7 +51,7 @@ async function loadRadios() {
 async function loadConfig() {
   try {
     const config = await window.smartunlink.getConfig();
-    document.getElementById('broadcastInterval').value = config.broadcastIntervalMs || 3000;
+    document.getElementById('broadcastInterval').value = config.broadcastIntervalMs || 1000;
 
     const configPath = await window.smartunlink.getConfigPath();
     document.getElementById('configPath').textContent = configPath;
