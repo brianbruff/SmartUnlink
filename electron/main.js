@@ -4,100 +4,17 @@ const fs = require('fs');
 const dgram = require('dgram');
 const os = require('os');
 const { v4: uuidv4 } = require('uuid');
-const net = require('net');
-
-// Per-radio MultiFlex GUI client state tracker
-const radioStates = new Map();
-const radioSockets = new Map();
-
-function getDefaultRadioState() {
-  return {
-    status: 'Available',
-    inuse_ip: '',
-    inuse_host: '',
-    available_clients: '2',
-    gui_client_handles: '',
-    gui_client_stations: '',
-    gui_client_programs: '',
-    gui_client_hosts: '',
-    gui_client_ips: ''
-  };
-}
-
-function ensureFlexTracker(ip) {
-  if (!ip) return;
-  if (!radioStates.has(ip)) {
-    radioStates.set(ip, getDefaultRadioState());
-  }
-
-  const existing = radioSockets.get(ip);
-  if (existing && !existing.destroyed) return;
-
-  const client = new net.Socket();
-  radioSockets.set(ip, client);
-  let buf = '';
-
-  client.connect(4992, ip, () => {
-    client.write('C1|sub client all\n');
-  });
-
-  client.on('data', (chunk) => {
-    buf += chunk.toString('ascii');
-    let idx;
-    while ((idx = buf.indexOf('\n')) >= 0) {
-      const line = buf.slice(0, idx).trim();
-      buf = buf.slice(idx + 1);
-
-      const mConn = line.match(/^S[0-9A-Fa-f]+\|client\s+0x([0-9A-Fa-f]+)\s+connected\s+(.*)/);
-      if (mConn) {
-        const handle = '0x' + mConn.at(1);
-        const kv = mConn.at(2);
-        const stM = kv.match(/station=([^\s]+)/);
-        const prM = kv.match(/program=([^\s]+)/);
-        const hoM = kv.match(/host=([^\s]+)/);
-        const ciM = kv.match(/ip=([^\s]+)/);
-
-        const station = stM ? stM.at(1) : '';
-        const program = prM ? prM.at(1) : '';
-        const host = hoM ? hoM.at(1) : '';
-        const clientIp = ciM ? ciM.at(1) : '';
-
-        if (station && !/DAX|CAT/i.test(program)) {
-          radioStates.set(ip, {
-            status: 'In_Use',
-            inuse_ip: clientIp,
-            inuse_host: host,
-            available_clients: '1',
-            gui_client_handles: handle,
-            gui_client_stations: station,
-            gui_client_programs: program,
-            gui_client_hosts: host,
-            gui_client_ips: clientIp
-          });
-        }
-      }
-
-      const mDisc = line.match(/^S[0-9A-Fa-f]+\|client\s+0x([0-9A-Fa-f]+)\s+disconnected/);
-      const current = radioStates.get(ip);
-      if (mDisc && current && current.gui_client_handles === ('0x' + mDisc.at(1))) {
-        radioStates.set(ip, getDefaultRadioState());
-      }
-    }
-  });
-
-  client.on('error', () => {
-    try { client.destroy(); } catch {}
-    radioSockets.delete(ip);
-  });
-
-  client.on('close', () => {
-    radioSockets.delete(ip);
-  });
-}
+const { syncTrackers, getDiscoveryState, stopAllTrackers, LICENSED_CLIENTS } = require('./flexClientTracker');
 
 // Configuration
+// configVersion 2: default broadcast interval changed from 3000 to 1000 ms
+const CONFIG_VERSION = 2;
+const DEFAULT_BROADCAST_INTERVAL_MS = 1000;
+const LEGACY_BROADCAST_INTERVAL_MS = 3000;
+
 let config = {
-  broadcastIntervalMs: 1000,
+  configVersion: CONFIG_VERSION,
+  broadcastIntervalMs: DEFAULT_BROADCAST_INTERVAL_MS,
   radios: []
 };
 
@@ -141,6 +58,7 @@ function loadConfig() {
       const data = fs.readFileSync(configPath, 'utf8');
       config = JSON.parse(data);
       console.log(`Loaded config from ${configPath}`);
+      migrateConfig();
     } else {
       // Create default config
       saveConfig();
@@ -149,6 +67,20 @@ function loadConfig() {
   } catch (err) {
     console.error('Error loading config:', err);
   }
+}
+
+// One-time upgrade of configs saved by older versions
+function migrateConfig() {
+  if ((config.configVersion || 1) >= CONFIG_VERSION) return;
+
+  // SmartSDR DAX/CAT expect discovery about once a second. Only move users who
+  // were still on the old default; keep any interval they chose themselves.
+  if (!config.broadcastIntervalMs || config.broadcastIntervalMs === LEGACY_BROADCAST_INTERVAL_MS) {
+    config.broadcastIntervalMs = DEFAULT_BROADCAST_INTERVAL_MS;
+  }
+  config.configVersion = CONFIG_VERSION;
+  saveConfig();
+  console.log(`Migrated config to version ${CONFIG_VERSION}`);
 }
 
 // Save configuration to JSON file
@@ -164,8 +96,8 @@ function saveConfig() {
 
 // Build VITA-49 Discovery Packet (ported from C# SmartUnlinkService)
 function buildVita49DiscoveryPacket(radio) {
-  ensureFlexTracker(radio.ipAddress);
-  const state = radioStates.get(radio.ipAddress) || getDefaultRadioState();
+  // Live MultiFlex client state, so DAX/CAT can find their GUI station
+  const state = getDiscoveryState(radio.ipAddress);
 
   // Build payload string (key=value pairs separated by space)
   const payloadStr = [
@@ -184,7 +116,7 @@ function buildVita49DiscoveryPacket(radio) {
     `radio_license_id=00-00-00-00-00-00`,
     `fpc_mac=`,
     `wan_connected=0`,
-    `licensed_clients=4`,
+    `licensed_clients=${LICENSED_CLIENTS}`,
     `available_clients=${state.available_clients}`,
     `max_panadapters=4`,
     `available_panadapters=4`,
@@ -285,6 +217,10 @@ function startBroadcasting() {
       const enabledRadios = config.radios.filter(r => r.enabled);
       const broadcastAddresses = getBroadcastAddresses();
 
+      // Track clients only for enabled radios; closes trackers for radios
+      // that were disabled, deleted or moved to a new IP
+      syncTrackers(enabledRadios.map(r => r.ipAddress));
+
       enabledRadios.forEach(radio => {
         const packet = buildVita49DiscoveryPacket(radio);
 
@@ -314,7 +250,7 @@ function startBroadcasting() {
           interfaceCount: broadcastAddresses.length
         });
       }
-    }, config.broadcastIntervalMs || 1000);
+    }, config.broadcastIntervalMs || DEFAULT_BROADCAST_INTERVAL_MS);
 
     console.log(`Broadcasting started (interval: ${config.broadcastIntervalMs}ms)`);
   });
@@ -330,11 +266,7 @@ function stopBroadcasting() {
     udpClient.close();
     udpClient = null;
   }
-  for (const s of radioSockets.values()) {
-    try { s.destroy(); } catch {}
-  }
-  radioSockets.clear();
-  radioStates.clear();
+  stopAllTrackers();
   console.log('Broadcasting stopped');
 }
 

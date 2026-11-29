@@ -1,5 +1,6 @@
 {
-  "broadcastIntervalMs": 3000,
+  "configVersion": 2,
+  "broadcastIntervalMs": 1000,
   "radios": [
     {
       "name": "Aurora-520",
