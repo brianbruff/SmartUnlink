@@ -61,7 +61,7 @@ npm start
 
 ## License
 
-MIT License - feel free to use, modify, and share.
+SmartUnlink is licensed under the [GNU General Public License v3.0](LICENSE). You're free to use, modify and share it; if you distribute a modified version, it must also be released under GPLv3 with its source code available.
 
 ---
 
