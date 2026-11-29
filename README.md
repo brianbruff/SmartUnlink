@@ -61,7 +61,7 @@ npm start
 
 ## License
 
-MIT License - feel free to use, modify, and share.
+MIT License - feel free to use, modify, and share. See [LICENSE](LICENSE).
 
 ---
 
